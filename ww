@@ -11,6 +11,7 @@ import select
 import shutil
 import subprocess
 import sys
+import tempfile
 import termios
 import textwrap
 import tty
@@ -18,6 +19,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -90,17 +92,130 @@ class WWError(Exception):
     """A user-facing error."""
 
 
-def run(argv: list[str], root: Path | None = None, capture: bool = False, check: bool = True) -> subprocess.CompletedProcess[str]:
-    try:
-        result = subprocess.run(
-            argv,
-            cwd=root,
-            text=True,
-            stdin=None,
-            stdout=subprocess.PIPE if capture else None,
-            stderr=subprocess.PIPE if capture else None,
-            check=False,
+def colima_profile() -> Path | None:
+    if sys.platform != "darwin" or Path("/Applications/Docker.app").exists():
+        return None
+    if os.environ.get("LANDO_ENGINE_CONFIG") or os.environ.get("DOCKER_CONTEXT") not in (None, "", "default", "colima"):
+        return None
+    lando = shutil.which("lando")
+    if not lando or Path(lando).resolve() != (Path.home() / ".lando" / "bin" / "lando").resolve():
+        return None
+    profile = Path.home() / ".colima" / "default"
+    if os.environ.get("DOCKER_HOST") not in (None, "", f"unix://{profile / 'docker.sock'}"):
+        return None
+    return profile if (profile / "colima.yaml").is_file() and shutil.which("colima") else None
+
+
+def colima_compose() -> str:
+    candidates = {}
+    for path in (Path.home() / ".lando" / "bin").glob("docker-compose-v*"):
+        match = re.fullmatch(r"docker-compose-v(\d+)\.(\d+)\.(\d+)", path.name)
+        if match and path.is_file() and os.access(path, os.X_OK):
+            candidates[tuple(map(int, match.groups()))] = str(path)
+    compose = candidates[max(candidates)] if candidates else shutil.which("docker-compose")
+    if not compose:
+        raise WWError("Docker Compose is required. Install it or use Lando’s bundled Compose executable.")
+    return compose
+
+
+def ensure_lando_network(docker: str, env: dict[str, str]) -> None:
+    network = "lando_bridge_network"
+    inspect = [docker, "network", "inspect", network]
+    if subprocess.run(inspect, capture_output=True, env=env).returncode == 0:
+        return
+    created = subprocess.run(
+        [docker, "network", "create", "--attachable", "--internal", network],
+        capture_output=True, text=True, env=env,
+    )
+    if created.returncode and subprocess.run(inspect, capture_output=True, env=env).returncode:
+        raise WWError(f"Could not create the Lando bridge on Colima: {created.stderr.strip()}")
+
+
+@contextmanager
+def colima_environment(profile: Path, starting: bool):
+    socket = profile / "docker.sock"
+    if not socket.is_socket():
+        raise WWError("Colima is not running. Run `colima start --activate=false` and retry.")
+    docker = shutil.which("docker")
+    if not docker:
+        raise WWError("Docker CLI is required for Colima. Install it and make sure it is on PATH.")
+    compose = colima_compose()
+
+    config = Path(os.environ.get("DOCKER_CONFIG") or Path.home() / ".docker")
+    config_file = config / "config.json"
+    desktop_helper_missing = False
+    if config_file.is_file() and not shutil.which("docker-credential-desktop"):
+        try:
+            settings = json.loads(config_file.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise WWError(f"Invalid Docker configuration: {config_file}") from exc
+        if not isinstance(settings, dict) or not isinstance(settings.get("credHelpers", {}), dict):
+            raise WWError(f"Invalid Docker configuration: {config_file}")
+        desktop_helper_missing = settings.get("credsStore") == "desktop" or "desktop" in settings.get("credHelpers", {}).values()
+
+    with tempfile.TemporaryDirectory(prefix="ww-colima-") as directory:
+        helpers = Path(directory)
+        if desktop_helper_missing:
+            # The default WordPress stack uses public images.
+            config = helpers / "docker-config"
+            config.mkdir()
+        env = dict(os.environ)
+        env.pop("DOCKER_CONTEXT", None)
+        host = f"unix://{socket}"
+        env.update(DOCKER_HOST=host, DOCKER_CONFIG=str(config))
+        if starting:
+            ensure_lando_network(docker, env)
+
+        scripts = {
+            # Lando 3 skips the Desktop version check with this sentinel.
+            "defaults": """if [ "$#" -eq 3 ] && [ "$1" = read ] &&
+   [ "$2" = /Applications/Docker.app/Contents/Info.plist ] &&
+   [ "$3" = CFBundleShortVersionString ]; then
+  printf '%s\\n' skip
+  exit 0
+fi
+exec /usr/bin/defaults "$@"
+""",
+            # Lando clears Docker variables before invoking these subprocesses.
+            "docker": """unset DOCKER_CONTEXT
+export DOCKER_HOST="$WW_ENGINE_HOST" DOCKER_CONFIG="$WW_CLIENT_CONFIG"
+exec "$WW_ENGINE_CLI" "$@"
+""",
+            "compose": """unset DOCKER_CONTEXT
+export DOCKER_HOST="$WW_ENGINE_HOST" DOCKER_CONFIG="$WW_CLIENT_CONFIG"
+exec "$WW_ORCHESTRATOR" "$@"
+""",
+        }
+        for name, body in scripts.items():
+            script = helpers / name
+            script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+            script.chmod(0o700)
+
+        env.update(
+            PATH=f"{helpers}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+            WW_ENGINE_HOST=host,
+            WW_CLIENT_CONFIG=str(config),
+            WW_ENGINE_CLI=docker,
+            WW_ORCHESTRATOR=compose,
+            LANDO_BIND_ADDRESS="127.0.0.1",
+            LANDO_ENGINE_CONFIG=json.dumps({"host": "127.0.0.1", "socketPath": str(socket)}),
+            LANDO_ORCHESTRATOR_BIN=str(helpers / "compose"),
+            LANDO_SETUP=json.dumps(dict(buildEngine=False, buildx=False, orchestrator=False,
+                                        skipNetworking=True, skipInstallCa=True)),
         )
+        yield env
+
+
+def run(argv: list[str], root: Path | None = None, capture: bool = False, check: bool = True,
+        *, uses_lando: bool = False) -> subprocess.CompletedProcess[str]:
+    profile = colima_profile() if uses_lando or argv[0] in ("lando", "docker") else None
+    try:
+        options = dict(cwd=root, text=True, capture_output=capture, check=False)
+        if profile:
+            with colima_environment(profile, starting=argv[:2] == ["lando", "start"]) as env:
+                result = subprocess.run(argv, env=env, **options)
+        else:
+            result = subprocess.run(argv, **options)
     except OSError as exc:
         raise WWError(f"Could not run {argv[0]}: {exc}") from exc
     if check and result.returncode != 0:
@@ -1208,7 +1323,7 @@ def show_tricks(root: Path, slug: str | None = None) -> int:
     if trick is None:
         raise WWError(f"Unknown trick {slug!r}. Available: {', '.join(item['slug'] for item in tricks)}")
     print(f"Running {trick['name']} ({slug})…", flush=True)
-    return run([sys.executable, str(trick["entrypoint"]), str(root)], root, check=False).returncode
+    return run([sys.executable, str(trick["entrypoint"]), str(root)], root, check=False, uses_lando=True).returncode
 
 
 def complete_tricks() -> None:

@@ -34,6 +34,17 @@ installed ww files; preserve customizations first. Start a new fish shell.
 Rerun after completion/PATH changes or moving this repository. Executable-only
 changes take effect in place. Other shells can call `/absolute/path/to/ww-repo/ww`.
 
+### Colima on macOS
+
+If you use Colima without Docker Desktop, start its default Docker profile with
+`colima start --activate=false`, then use the regular `ww` commands. `ww` routes
+Lando and Compose to Colima for the current command. It leaves the active Docker
+context alone. On first startup it creates Lando's internal bridge if missing.
+If Docker is still configured to use the missing Desktop credential helper,
+`ww` uses a temporary config for public images. This path uses the standard
+Lando executable in `~/.lando/bin`. It was built for Lando 3.26.9, with its
+bundled Compose or a standalone `docker-compose` executable.
+
 ## First task: a disposable WordPress site
 
 Choose a new folder outside other Lando sites, with no `wordpress/`, `db/`, or

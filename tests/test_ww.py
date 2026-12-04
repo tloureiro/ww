@@ -33,6 +33,41 @@ class FakeTTYOutput(io.StringIO):
         return True
 
 
+class ColimaTests(unittest.TestCase):
+    def test_colima_scope_preserves_docker_settings_and_skips_desktop_setup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / "default"
+            config = Path(directory) / "config"
+            config.mkdir()
+            original = config / "config.json"
+            original.write_text('{"credsStore":"desktop"}')
+            with patch.dict(os.environ, {"DOCKER_CONFIG": str(config), "DOCKER_CONTEXT": "colima"}), \
+                 patch.object(Path, "is_socket", return_value=True), \
+                 patch.object(ww.shutil, "which", side_effect=lambda name: "/usr/bin/docker" if name == "docker" else None), \
+                 patch.object(ww, "colima_compose", return_value="/example/docker-compose"), \
+                 patch.object(ww, "ensure_lando_network") as bridge:
+                with ww.colima_environment(profile, starting=True) as env:
+                    self.assertEqual(json.loads(env["LANDO_ENGINE_CONFIG"])["socketPath"], str(profile / "docker.sock"))
+                    self.assertIs(json.loads(env["LANDO_SETUP"])["buildEngine"], False)
+                    self.assertEqual(env["DOCKER_HOST"], f"unix://{profile / 'docker.sock'}")
+                    self.assertNotIn("DOCKER_CONTEXT", env)
+                    self.assertNotEqual(Path(env["DOCKER_CONFIG"]), config)
+                    helper = Path(env["LANDO_ORCHESTRATOR_BIN"])
+                    self.assertTrue(helper.is_file())
+                self.assertFalse(helper.exists())
+                self.assertEqual(os.environ["DOCKER_CONTEXT"], "colima")
+            self.assertEqual(original.read_text(), '{"credsStore":"desktop"}')
+            bridge.assert_called_once()
+
+    def test_status_does_not_create_a_bridge(self):
+        with patch.object(Path, "is_socket", return_value=True), \
+             patch.object(ww.shutil, "which", return_value="/usr/bin/docker"), \
+             patch.object(ww, "colima_compose", return_value="/example/docker-compose"), \
+             patch.object(ww, "ensure_lando_network") as bridge:
+            with ww.colima_environment(Path("/example/profile"), starting=False):
+                bridge.assert_not_called()
+
+
 @contextmanager
 def fake_picker(keys, terminal=(120, 24)):
     output = FakeTTYOutput()
