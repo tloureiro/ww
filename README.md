@@ -71,6 +71,10 @@ The default local login is **admin / admin**, email `a@a.com`. Keep these sites 
 and change credentials before any wider exposure. Source provenance and a project
 license remain unconfirmed; no open-source license grant or release is declared.
 
+New sites use Nginx through Lando's WordPress recipe. `ww tricks multisite`
+supports Nginx and Apache. Use `ww create --apache` when a site needs Apache.
+WordPress generates clean permalink paths such as `/other-section/`.
+
 ## Files and data effects
 
 | Action | Effect |
@@ -80,7 +84,7 @@ license remain unconfirmed; no open-source license grant or release is declared.
 | `stop`, `start` | Stop/start containers; retain project data. `start` does not install a missing database. |
 | `reset-db` | After confirmation, stop, delete `db/`, start, reinstall with the default admin login. Keeps WordPress files. |
 | `destroy` | After confirmation, destroy Lando containers and delete `db/`; keep source and configuration. |
-| `tricks multisite` | After its own confirmation, convert database/configuration and replace Apache rewrite rules. No backup. |
+| `tricks multisite` | After confirmation, convert to a subdirectory network and configure URL rewrites. On Nginx, rebuild the site's web service. No backup. |
 
 No destructive command creates a backup. Export a database and preserve source,
 configuration and uploads before any destructive task; a live `db/` copy is not

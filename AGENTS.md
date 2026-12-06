@@ -46,9 +46,11 @@
   `ww wp` delegates suggestions to the site's WP-CLI and stays quiet on failure.
   Tricks are `tricks/<slug>/{manifest.json,run.py}` and receive the absolute site
   root as their argument/cwd; additions are discovered dynamically.
-- Multisite is Apache/subdirectory-only, confirms without backup, rejects custom
-  or overriding rewrite files, writes `.htaccess` atomically and verifies the
-  network. Partial conversion errors must say what may already have changed.
+- Multisite is subdirectory-only and supports Apache and Nginx. It confirms
+  without backup and rejects custom or overriding rewrite files. Apache updates
+  `.htaccess` atomically. Nginx installs a project vhost and validates the rebuilt
+  service before changing WordPress. Verify the network after conversion and
+  report what may already have changed on failure.
 - Keep docs generic and use synthetic examples. Do not put personal paths, private
   site data, credentials beyond documented local defaults, or unrelated context in
   fixtures/docs. Keep claims about users, metrics, attribution, license rights,

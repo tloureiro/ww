@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Use Nginx for new sites. `ww create --apache` selects Apache.
+- Support subdirectory multisite on Nginx. The trick writes a project vhost and
+  checks the rebuilt Nginx service before converting WordPress.
+- Configure clean WordPress permalinks after installation and database reset,
+  including the rewrite rules needed for Apache.
 - Answer fish's terminal capability handshake in the interactive completion test
   fixture so newer fish versions can reach the prompt in offline checks.
 

@@ -2,6 +2,11 @@ function __ww_at_command
     test (count (commandline -opc)) -eq 1
 end
 
+function __ww_create_option
+    set -l words (commandline -opc)
+    test (count $words) -eq 2; and test "$words[2]" = create
+end
+
 function __ww_plugin_subcommand
     set -l words (commandline -opc)
     test (count $words) -eq 2; and test "$words[2]" = plugin
@@ -94,7 +99,8 @@ function __ww_running_site
     test (count $words) -eq 2; and contains -- "$words[2]" stop destroy
 end
 
-complete -c ww -f -n __ww_at_command -a create -d 'Create a WordPress site'
+complete -c ww -f -n __ww_at_command -a create -d 'Create a WordPress site with Nginx'
+complete -c ww -f -n __ww_create_option -l apache -d 'Use Apache for this site'
 complete -c ww -f -n __ww_at_command -a list -d 'List ww sites'
 complete -c ww -f -n __ww_at_command -a start -d 'Start this site'
 complete -c ww -f -n __ww_at_command -a stop -d 'Stop this site'

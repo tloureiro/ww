@@ -133,9 +133,8 @@ class CatalogTests(unittest.TestCase):
 
 
 class MultisiteTests(unittest.TestCase):
-    def site(self, root):
-        (root / ".ww.json").write_text("{}")
-        (root / ".lando.yml").write_text("recipe: wordpress\n")
+    def site(self, root, *, server="apache"):
+        ww.write_project(root, "site", "Site", web_server=server)
         webroot = root / "wordpress"
         webroot.mkdir()
         (webroot / "wp-config.php").write_text("<?php\n")
@@ -155,12 +154,13 @@ class MultisiteTests(unittest.TestCase):
             webroot = self.site(root)
             (webroot / ".htaccess").write_text("Custom before\n# BEGIN WordPress\nOld rules\n# END WordPress\nCustom after\n")
             with patch.object(multisite, "lando", side_effect=self.preflight_results()) as lando:
-                home, path, content = multisite.preflight(root)
+                home, path, content, nginx = multisite.preflight(root)
             self.assertEqual(home, "https://site.lndo.site")
             self.assertEqual(path, webroot / ".htaccess")
             self.assertTrue(content.startswith("Custom before\n# BEGIN WordPress"))
             self.assertTrue(content.endswith("# END WordPress\nCustom after\n"))
             self.assertIn("RewriteRule . index.php [L]", content)
+            self.assertIsNone(nginx)
             self.assertEqual(lando.call_args_list[2].args[1:], ("wp", "core", "is-installed", "--network"))
 
     def test_preflight_rejects_already_multisite_and_nonroot_url(self):
@@ -174,13 +174,10 @@ class MultisiteTests(unittest.TestCase):
                 with self.assertRaisesRegex(multisite.TrickError, "root-path"):
                     multisite.preflight(root)
 
-    def test_preflight_rejects_nginx_custom_rewrite_and_override(self):
+    def test_preflight_rejects_custom_apache_rewrite_and_override(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             webroot = self.site(root)
-            with patch.object(multisite, "lando", side_effect=self.preflight_results(apache=False)):
-                with self.assertRaisesRegex(multisite.TrickError, "Apache"):
-                    multisite.preflight(root)
             (webroot / ".htaccess").write_text("Custom rewrite only\n")
             with patch.object(multisite, "lando") as lando:
                 with self.assertRaisesRegex(multisite.TrickError, "no single WordPress"):
@@ -191,11 +188,64 @@ class MultisiteTests(unittest.TestCase):
             with self.assertRaisesRegex(multisite.TrickError, "overrides"):
                 multisite.preflight(root)
 
+    def test_nginx_rebuild_and_config_check_precede_database_conversion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            webroot = self.site(root, server="nginx")
+            landofile = root / ".lando.yml"
+            original = landofile.read_text()
+            replies = self.preflight_results(apache=False) + [
+                result(), result(output=multisite.NGINX_REWRITE), result(), result(),
+            ]
+            with patch.object(multisite, "lando", side_effect=replies) as lando, patch.object(
+                multisite.sys.stdin, "isatty", return_value=True
+            ), patch("builtins.input", return_value="yes"), redirect_stdout(io.StringIO()):
+                self.assertEqual(multisite.convert(root), 0)
+            self.assertEqual(landofile.read_text().replace(multisite.NGINX_CONFIG, ""), original)
+            self.assertEqual((root / multisite.NGINX_VHOST).read_text(), multisite.NGINX_REWRITE)
+            self.assertFalse((webroot / ".htaccess").exists())
+            self.assertEqual([call.args[1:] for call in lando.call_args_list[4:]], [
+                ("rebuild", "--service", "appserver_nginx", "--yes"),
+                ("ssh", "--service", "appserver_nginx", "--user", "root", "--command", "nginx -T"),
+                ("wp", "core", "multisite-convert", "--base=/"),
+                ("wp", "core", "is-installed", "--network"),
+            ])
+
+    def test_nginx_conflicts_are_rejected_before_conversion(self):
+        for filename in (".lando.local.yml", multisite.NGINX_VHOST, ".lando.yml"):
+            with self.subTest(filename=filename), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.site(root, server="nginx")
+                target = root / filename
+                target.write_text("# custom configuration\n")
+                with patch.object(multisite, "lando", side_effect=self.preflight_results(apache=False)) as lando:
+                    with self.assertRaises(multisite.TrickError):
+                        multisite.preflight(root)
+                self.assertEqual(lando.call_count, 1)
+                self.assertEqual(target.read_text(), "# custom configuration\n")
+
+    def test_nginx_config_failure_preserves_files_for_retry_without_database_conversion(self):
+        for replies, error in (([result(1)], "rebuild failed"), ([result(), result()], "configuration check")):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.site(root, server="nginx")
+                with patch.object(
+                    multisite, "lando", side_effect=self.preflight_results(apache=False) + replies
+                ) as lando, patch.object(multisite.sys.stdin, "isatty", return_value=True), patch(
+                    "builtins.input", return_value="yes"
+                ), redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(multisite.TrickError, error):
+                        multisite.convert(root)
+                self.assertFalse(any("multisite-convert" in call.args for call in lando.call_args_list))
+                plan = multisite.nginx_files(root)
+                self.assertEqual(plan.landofile, plan.prepared_landofile)
+                self.assertEqual((root / multisite.NGINX_VHOST).read_text(), multisite.NGINX_REWRITE)
+
     def test_confirmation_cancel_and_noninteractive_do_not_convert(self):
-        with patch.object(multisite, "preflight", return_value=("https://site.lndo.site", Path("/site/wordpress/.htaccess"), "rules")), patch.object(multisite.sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="no"), patch.object(multisite, "lando") as lando, redirect_stdout(io.StringIO()):
+        with patch.object(multisite, "preflight", return_value=("https://site.lndo.site", Path("/site/wordpress/.htaccess"), "rules", None)), patch.object(multisite.sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="no"), patch.object(multisite, "lando") as lando, redirect_stdout(io.StringIO()):
             self.assertEqual(multisite.convert(Path("/site")), 0)
         lando.assert_not_called()
-        with patch.object(multisite, "preflight", return_value=("https://site.lndo.site", Path("/site/wordpress/.htaccess"), "rules")), patch.object(multisite.sys.stdin, "isatty", return_value=False), patch.object(multisite, "lando") as lando:
+        with patch.object(multisite, "preflight", return_value=("https://site.lndo.site", Path("/site/wordpress/.htaccess"), "rules", None)), patch.object(multisite.sys.stdin, "isatty", return_value=False), patch.object(multisite, "lando") as lando:
             with self.assertRaisesRegex(multisite.TrickError, "interactive terminal"):
                 multisite.convert(Path("/site"))
         lando.assert_not_called()
@@ -206,7 +256,7 @@ class MultisiteTests(unittest.TestCase):
             webroot = self.site(root)
             old = "Before\n# BEGIN WordPress\nOld\n# END WordPress\nAfter\n"
             (webroot / ".htaccess").write_text(old)
-            with patch.object(multisite, "preflight", return_value=("https://site.lndo.site", webroot / ".htaccess", multisite.rewrite_contents(old))), patch.object(multisite.sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="yes"), patch.object(multisite, "lando", side_effect=[result(), result()]) as lando, redirect_stdout(io.StringIO()) as output:
+            with patch.object(multisite, "preflight", return_value=("https://site.lndo.site", webroot / ".htaccess", multisite.rewrite_contents(old), None)), patch.object(multisite.sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="yes"), patch.object(multisite, "lando", side_effect=[result(), result()]) as lando, redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(multisite.convert(root), 0)
             self.assertIn("Before\n# BEGIN WordPress", (webroot / ".htaccess").read_text())
             self.assertIn("# END WordPress\nAfter", (webroot / ".htaccess").read_text())
@@ -218,18 +268,18 @@ class MultisiteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             webroot = self.site(root)
-            with patch.object(multisite, "preflight", return_value=("https://site.lndo.site", webroot / ".htaccess", "rules")), patch.object(multisite.sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="yes"), patch.object(multisite, "lando", return_value=result(1)), redirect_stdout(io.StringIO()):
+            with patch.object(multisite, "preflight", return_value=("https://site.lndo.site", webroot / ".htaccess", "rules", None)), patch.object(multisite.sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="yes"), patch.object(multisite, "lando", return_value=result(1)), redirect_stdout(io.StringIO()):
                 with self.assertRaisesRegex(multisite.TrickError, "conversion failed"):
                     multisite.convert(root)
             self.assertFalse((webroot / ".htaccess").exists())
 
     def test_rewrite_failure_after_conversion_reports_partial_state(self):
-        with patch.object(multisite, "preflight", return_value=("https://site.lndo.site", Path("/site/wordpress/.htaccess"), "rules")), patch.object(multisite.sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="yes"), patch.object(multisite, "lando", return_value=result()), patch.object(multisite, "write_rewrite", side_effect=OSError("disk full")), redirect_stdout(io.StringIO()):
+        with patch.object(multisite, "preflight", return_value=("https://site.lndo.site", Path("/site/wordpress/.htaccess"), "rules", None)), patch.object(multisite.sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="yes"), patch.object(multisite, "lando", return_value=result()), patch.object(multisite, "write_rewrite", side_effect=OSError("disk full")), redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(multisite.TrickError, "conversion completed, but .htaccess could not be updated"):
                 multisite.convert(Path("/site"))
 
     def test_network_check_failure_after_conversion_reports_partial_state(self):
-        with patch.object(multisite, "preflight", return_value=("https://site.lndo.site", Path("/site/wordpress/.htaccess"), "rules")), patch.object(multisite.sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="yes"), patch.object(multisite, "lando", side_effect=[result(), result(1)]), patch.object(multisite, "write_rewrite"), redirect_stdout(io.StringIO()):
+        with patch.object(multisite, "preflight", return_value=("https://site.lndo.site", Path("/site/wordpress/.htaccess"), "rules", None)), patch.object(multisite.sys.stdin, "isatty", return_value=True), patch("builtins.input", return_value="yes"), patch.object(multisite, "lando", side_effect=[result(), result(1)]), patch.object(multisite, "write_rewrite"), redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(multisite.TrickError, "network check failed"):
                 multisite.convert(Path("/site"))
 

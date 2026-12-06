@@ -48,6 +48,14 @@ elif args[:3] == ['wp', 'config', 'create']:
 elif args[:3] == ['wp', 'core', 'install']:
     (root / 'db').mkdir(exist_ok=True)
     (root / 'db' / 'synthetic-data').write_text('fresh database')
+elif args[:2] == ['wp', 'eval'] and 'set_permalink_structure' in args[2]:
+    assert (root / 'db' / 'synthetic-data').is_file(), 'permalinks must follow installation'
+    if os.environ.get('WW_TEST_FAIL') == 'permalinks':
+        print('synthetic permalink failure', file=sys.stderr)
+        sys.exit(7)
+    structure = '/%year%/%monthnum%/%day%/%postname%/'
+    assert structure in args[2]
+    (root / 'db' / 'synthetic-permalinks').write_text(structure)
 elif args[:2] == ['wp', 'eval']:
     print(json.dumps({'title': 'Synthetic Site', 'url': 'https://demo.lndo.site',
                      'theme': {}, 'plugins': [], 'database': None}))
@@ -114,6 +122,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_create_inspect_wp_stop_restart_reset_and_destroy_journey(self):
         self.assertIn("Site: https://demo.lndo.site", self.cli("create").stdout)
+        permalinks = self.root / "db" / "synthetic-permalinks"
+        self.assertEqual(permalinks.read_text(), "/%year%/%monthnum%/%day%/%postname%/")
         child = self.root / "wordpress" / "child"
         child.mkdir()
         self.assertIn("Synthetic Site", self.cli("status", cwd=child).stdout)
@@ -132,6 +142,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(data.read_text(), "old database")
         self.cli("reset-db", answer="yes")
         self.assertEqual(data.read_text(), "fresh database")
+        self.assertEqual(permalinks.read_text(), "/%year%/%monthnum%/%day%/%postname%/")
         count = len(self.calls())
         self.assertIn("interactive terminal", self.cli("destroy", code=1).stderr)
         self.assertEqual(len(self.calls()), count)
@@ -166,6 +177,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue((self.root / "wordpress" / "wp-config.php").is_file())
         self.cli("reset-db", answer="yes")
         self.assertEqual(data.read_text(), "fresh database")
+
+    def test_permalink_failure_reports_installed_wordpress_and_preserves_files(self):
+        failed = self.cli("create", fail="permalinks", code=1)
+        self.assertIn("WordPress is installed, but permalink setup failed", failed.stderr)
+        self.assertTrue((self.root / "db" / "synthetic-data").is_file())
+        self.assertTrue((self.root / "wordpress" / "wp-config.php").is_file())
 
     def test_help_bad_arguments_and_missing_site_do_not_invoke_lando(self):
         self.cli("--help", cwd=self.away)

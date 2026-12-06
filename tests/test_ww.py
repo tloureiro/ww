@@ -105,6 +105,7 @@ class CreateTests(unittest.TestCase):
             self.assertTrue((root / "wordpress").is_dir())
             self.assertTrue((root / "db").is_dir())
             self.assertEqual((root / "wp-cli.yml").read_text(), "path: wordpress\n")
+            self.assertIn("\n  via: nginx\n", (root / ".lando.yml").read_text())
             self.assertIn("php: '8.3'", (root / ".lando.yml").read_text())
             self.assertIn("database: mysql:8.0", (root / ".lando.yml").read_text())
             self.assertIn(str(root / "db"), (root / ".lando.yml").read_text())
@@ -117,6 +118,13 @@ class CreateTests(unittest.TestCase):
             self.assertEqual(calls[0], ["lando", "start"])
             self.assertIn(["lando", "wp", "core", "download"], calls)
             self.assertTrue(any(call[:4] == ["lando", "wp", "core", "install"] for call in calls))
+
+    def test_create_apache_option_selects_apache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(ww.Path, "cwd", return_value=root), patch.object(ww, "require_lando"), patch.object(ww, "_list_records", return_value=[]), patch.object(ww, "run"), redirect_stdout(io.StringIO()):
+                self.assertEqual(ww.main(["create", "--apache"]), 0)
+            self.assertIn("\n  via: apache\n", (root / ".lando.yml").read_text())
 
     def test_create_uses_next_free_name_including_stopped_apps(self):
         with tempfile.TemporaryDirectory() as directory:

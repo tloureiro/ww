@@ -88,6 +88,38 @@ echo wp_json_encode(array(
 '''
 
 
+INSTALL_PERMALINKS_PHP = r"""
+global $wp_rewrite;
+$structure = preg_replace('#^/?index\.php(?=/|$)#', '', (string) get_option('permalink_structure'));
+if ($structure === '' || $structure === '/') {
+    $structure = '/%year%/%monthnum%/%day%/%postname%/';
+}
+$wp_rewrite->set_permalink_structure($structure);
+if (get_option('permalink_structure') !== $structure) {
+    WP_CLI::error('Could not save the permalink structure.');
+}
+
+// WP-CLI runs under PHP CLI, so WordPress cannot detect Apache's rewrite module.
+$services = json_decode((string) getenv('LANDO_INFO'), true);
+$via = $services['appserver']['via'] ?? '';
+if (str_starts_with($via, 'apache') && !is_multisite()) {
+    require_once ABSPATH . 'wp-admin/includes/file.php';
+    require_once ABSPATH . 'wp-admin/includes/misc.php';
+    $htaccess = get_home_path() . '.htaccess';
+    if (!file_exists($htaccess . '-lando') && !is_link($htaccess . '-lando')) {
+        if (is_link($htaccess) || (file_exists($htaccess) && !is_file($htaccess))) {
+            WP_CLI::error('Refusing to write permalinks to a non-regular .htaccess.');
+        }
+        add_filter('got_rewrite', '__return_true');
+        if (!save_mod_rewrite_rules()) {
+            WP_CLI::error('Could not write the WordPress rules to .htaccess.');
+        }
+    }
+}
+flush_rewrite_rules(false);
+"""
+
+
 class WWError(Exception):
     """A user-facing error."""
 
@@ -277,13 +309,14 @@ def yaml_string(value: str) -> str:
     return json.dumps(value)
 
 
-def write_project(root: Path, name: str, title: str) -> None:
+def write_project(root: Path, name: str, title: str, *, web_server: str) -> None:
     db_path = str(root / "db")
     landofile = (
         f"name: {yaml_string(name)}\n"
         "recipe: wordpress\n"
         "config:\n"
         "  webroot: wordpress\n"
+        f"  via: {web_server}\n"
         "  php: '8.3'\n"
         "  database: mysql:8.0\n"
         "services:\n"
@@ -317,9 +350,13 @@ def install_site(root: Path, marker: dict[str, Any], download: bool) -> None:
         f"--title={marker['title']}", f"--admin_user={ADMIN_USER}",
         f"--admin_password={ADMIN_PASSWORD}", f"--admin_email={ADMIN_EMAIL}", "--skip-email",
     ], root)
+    try:
+        run(["lando", "wp", "eval", INSTALL_PERMALINKS_PHP], root)
+    except WWError as exc:
+        raise WWError(f"WordPress is installed, but permalink setup failed: {exc}") from exc
 
 
-def create(root: Path | None = None) -> None:
+def create(root: Path | None = None, *, apache: bool = False) -> None:
     root = (root or Path.cwd()).resolve()
     for path in (root, *root.parents):
         if os.path.lexists(path / LANDOFILE) or os.path.lexists(path / MARKER):
@@ -334,7 +371,7 @@ def create(root: Path | None = None) -> None:
     try:
         (root / "wordpress").mkdir()
         (root / "db").mkdir()
-        write_project(root, name, title)
+        write_project(root, name, title, web_server="apache" if apache else "nginx")
         marker = read_marker(root)
         run(["lando", "start"], root)
         install_site(root, marker, download=True)
@@ -1366,6 +1403,7 @@ def plugin_install_usage() -> None:
 def usage() -> None:
     print("Usage: ww <command> [arguments]")
     print("Commands: " + ", ".join(COMMANDS))
+    print("Create: ww create [--apache] (defaults to Nginx)")
     print("Plugin install: ww plugin install <slug-or-search> [version]")
     print("Plugin list: ww plugin list")
     print("Tricks: ww tricks [slug]")
@@ -1393,8 +1431,8 @@ def main(args: list[str] | None = None) -> int:
         if command == "__complete_running" and not rest:
             complete_running()
             return 0
-        if command == "create" and not rest:
-            create()
+        if command == "create" and rest in ([], ["--apache"]):
+            create(apache=rest == ["--apache"])
         elif command == "list" and not rest:
             show_list()
         elif command == "start" and not rest:

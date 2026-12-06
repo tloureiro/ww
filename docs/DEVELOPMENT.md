@@ -54,8 +54,8 @@ Do not run lifecycle operations concurrently on the same site.
 
 `tests/test_ww.py` covers create, discovery, forwarded args/exits, lifecycle errors,
 plugin pickers, status output and actual fish completion/PTY interaction.
-`tests/test_tricks.py` covers catalog extension, confirmation/preflight and partial
-multisite conversion/rewrite failure.
+`tests/test_tricks.py` covers catalog extension, confirmation/preflight, Apache
+rewrite failures, and Nginx configuration, rebuild and retry behavior.
 
 `tests/test_workflow.py` runs the real ww CLI in independent subprocesses against
 stateful fake Lando/Docker executables. A temporary fixture bounds every call's
